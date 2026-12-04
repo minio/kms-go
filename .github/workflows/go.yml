@@ -24,9 +24,9 @@ jobs:
          go build ./kms ./kes
          go vet ./kms ./kes
     - name: Lint
-      uses: golangci/golangci-lint-action@v7
+      uses: golangci/golangci-lint-action@v9
       with:
-        version: v2.11.3
+        version: v2.15.0
         args: --config ./.golangci.yml --timeout=5m ./kms ./kes
   test:
     name: Test ${{ matrix.os }}
