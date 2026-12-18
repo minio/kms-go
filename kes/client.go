@@ -7,6 +7,7 @@ package kes
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -81,7 +82,7 @@ type Client struct {
 
 // NewClient returns a new KES client that uses an API key
 // for authentication.
-func NewClient(endpoint string, key APIKey, options ...CertificateOption) (*Client, error) {
+func NewClient(endpoint string, key crypto.Signer, options ...CertificateOption) (*Client, error) {
 	cert, err := GenerateCertificate(key, options...)
 	if err != nil {
 		return nil, err

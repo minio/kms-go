@@ -5,109 +5,241 @@
 package kes
 
 import (
+	"bytes"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/asn1"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/pem"
 	"errors"
 	"io"
 	"math/big"
-	"strings"
 	"time"
+
+	"aead.dev/mtls"
 )
 
-// APIKey is an object that can generate a private/public key pair.
-type APIKey interface {
-	// Public returns the public key that coresponds to
-	// the public key.
-	Public() crypto.PublicKey
-
-	// Private returns the private key that correspons
-	// to the public key.
-	Private() crypto.PrivateKey
-
-	// Identity returns the Identity of the public key.
-	//
-	// The identity is the cryptographic fingerprint of
-	// the raw DER-encoded public key as present in a
-	// corresponding X509 cerificate.
-	Identity() Identity
-
-	// String returns the APIKey's textual representation.
-	String() string
+// APIKey is a private key that can be used to authenticate to a
+// KES server via mTLS. Its public key identifies the API key.
+//
+// An APIKey wraps an [mtls.PrivateKey] and represents Ed25519 keys
+// in the format KES has always used:
+//
+//	kes:v1:AGaV6VXHasF0FnaB60WdCOeTZ8eTIDikL4zlN16c8NAs
+//
+// Any other type of key uses the textual representation of an
+// mtls.PrivateKey - for example "k2:..." for ECDSA keys. When
+// parsing, an APIKey accepts both formats. An Ed25519 key in the
+// legacy format and in the "k1:..." format of an mtls.PrivateKey
+// is the same key and has the same Identity.
+//
+// The zero value is not a valid APIKey. Use [ParseAPIKey] or
+// [GenerateAPIKey], or wrap an existing [mtls.PrivateKey]:
+//
+//	key := kes.APIKey{PrivateKey: *mtlsKey}
+//
+// [GenerateCertificate] and [NewClient] return an error for the zero
+// value. Its Identity is [IdentityUnknown], its String method returns
+// the empty string and its MarshalText method returns an error. Calling
+// Public or Sign on it panics.
+//
+// An APIKey is a secret. Its String and MarshalText methods return the
+// private key in plaintext, so anything that encodes or prints an APIKey
+// - for example [encoding/json], [encoding/xml] or the fmt package -
+// writes the private key. Do not put an APIKey into a value that gets
+// logged or sent to a third party.
+type APIKey struct {
+	mtls.PrivateKey
 }
 
-// GenerateAPIKey generates a new random API key. If rand
+// GenerateAPIKey generates a new Ed25519 API key. If rand
 // is nil, crypto/rand.Reader is used.
-func GenerateAPIKey(rand io.Reader) (APIKey, error) {
-	pub, priv, err := ed25519.GenerateKey(rand)
+func GenerateAPIKey(rand io.Reader) (*APIKey, error) {
+	_, priv, err := ed25519.GenerateKey(rand)
 	if err != nil {
 		return nil, err
 	}
-	id, err := ed25519Identity(pub)
+	key, err := mtls.NewPrivateKey(priv)
 	if err != nil {
 		return nil, err
 	}
-	return &apiKey{
-		key:      priv,
-		identity: id,
-	}, nil
+	return &APIKey{PrivateKey: *key}, nil
 }
 
-// ParseAPIKey parses a formatted APIKey and returns the
-// value it represents.
-func ParseAPIKey(s string) (APIKey, error) {
-	const (
-		Header      = "kes:v1:"
-		Ed25519Type = 0
-	)
-	b, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(s, Header))
-	if err != nil {
+// ParseAPIKey parses s as APIKey and returns the value it represents.
+// It accepts the legacy KES format - "kes:v1:..." - and the textual
+// representation of an [mtls.PrivateKey].
+func ParseAPIKey(s string) (*APIKey, error) {
+	var key APIKey
+	if err := key.UnmarshalText([]byte(s)); err != nil {
 		return nil, err
+	}
+	return &key, nil
+}
+
+// Identity returns the Identity of the API key's public key.
+//
+// The identity is the hex-encoded SHA-256 hash of the raw DER-encoded
+// public key as present in a corresponding X.509 certificate - for any
+// type of key.
+//
+// In contrast to the embedded [mtls.PrivateKey], it returns a KES
+// [Identity] and not an [mtls.Identity]. An APIKey is therefore not
+// an [mtls.Signer], but its embedded PrivateKey is.
+func (k APIKey) Identity() Identity {
+	id := k.PrivateKey.Identity()
+	if id.IsZero() {
+		return IdentityUnknown
+	}
+
+	// An mtls.Identity is the SHA-256 hash of the public key, just like
+	// a KES Identity. Only the textual representation is different.
+	b, _ := id.MarshalBinary() // never fails: "h1:" followed by the hash
+	return Identity(hex.EncodeToString(b[len("h1:"):]))
+}
+
+// String returns the API key's textual representation. It contains
+// the private key in plaintext. It returns the empty string for the
+// zero value and if the key's type is not supported.
+func (k APIKey) String() string {
+	b, err := k.MarshalText()
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// MarshalText returns the API key's textual representation:
+// the legacy KES format for Ed25519 keys and the format of an
+// [mtls.PrivateKey] for any other key. It contains the private
+// key in plaintext. It returns an error for the zero value.
+func (k APIKey) MarshalText() ([]byte, error) {
+	switch priv := k.Private().(type) {
+	case nil:
+		return nil, errZeroAPIKey
+	case ed25519.PrivateKey:
+		var b [len(legacyAPIKeyHeader) + 44]byte
+		text := append(b[:0], legacyAPIKeyHeader...)
+		text = base64.StdEncoding.AppendEncode(text, append([]byte{legacyEd25519Type}, priv.Seed()...))
+		return text, nil
+	}
+	return k.PrivateKey.MarshalText()
+}
+
+// UnmarshalText parses text as APIKey. See [ParseAPIKey]
+// for the accepted formats.
+func (k *APIKey) UnmarshalText(text []byte) error {
+	// The legacy format has a header, but KES also accepted legacy keys
+	// without it. Such a key is plain base64 and never contains a ':'.
+	// A mtls.PrivateKey always has a "k<N>:" prefix.
+	if !bytes.HasPrefix(text, []byte(legacyAPIKeyHeader)) && bytes.IndexByte(text, ':') >= 0 {
+		var key mtls.PrivateKey
+		if err := key.UnmarshalText(text); err != nil {
+			return err
+		}
+		k.PrivateKey = key
+		return nil
+	}
+
+	text = bytes.TrimPrefix(text, []byte(legacyAPIKeyHeader))
+	b, err := base64.StdEncoding.DecodeString(string(text))
+	if err != nil {
+		return err
 	}
 	if len(b) != 1+ed25519.SeedSize {
-		return nil, errors.New("kes: invalid API key: invalid length")
+		return errors.New("kes: invalid API key: invalid length")
 	}
-	if b[0] != Ed25519Type {
-		return nil, errors.New("kes: invalid API key: unsupported type")
+	if b[0] != legacyEd25519Type {
+		return errors.New("kes: invalid API key: unsupported type")
 	}
-	key := ed25519.NewKeyFromSeed(b[1:])
-	id, err := ed25519Identity(key[ed25519.SeedSize:])
+	key, err := mtls.NewPrivateKey(ed25519.NewKeyFromSeed(b[1:]))
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return &apiKey{
-		key:      key,
-		identity: id,
-	}, nil
+	k.PrivateKey = *key
+	return nil
+}
+
+const (
+	legacyAPIKeyHeader = "kes:v1:"
+	legacyEd25519Type  = 0
+)
+
+var (
+	errNoPrivateKey = errors.New("kes: no private key")
+	errZeroAPIKey   = errors.New("kes: invalid API key: zero value")
+)
+
+// checkSigner returns an error if key is nil, a nil *rsa.PrivateKey or
+// *ecdsa.PrivateKey, or the zero value of an APIKey or mtls.PrivateKey.
+// Using such a key would panic.
+func checkSigner(key crypto.Signer) error {
+	switch k := key.(type) {
+	case nil:
+		return errNoPrivateKey
+	case *rsa.PrivateKey:
+		if k == nil {
+			return errNoPrivateKey
+		}
+	case *ecdsa.PrivateKey:
+		if k == nil {
+			return errNoPrivateKey
+		}
+	case *mldsa.PrivateKey:
+		if k == nil {
+			return errNoPrivateKey
+		}
+	case *APIKey:
+		if k == nil || k.Private() == nil {
+			return errZeroAPIKey
+		}
+	case *mtls.PrivateKey:
+		if k == nil || k.Private() == nil {
+			return errZeroAPIKey
+		}
+	}
+	return nil
 }
 
 // CertificateOption is a function modifying the passed *x509.Certificate.
 type CertificateOption func(*x509.Certificate)
 
-// GenerateCertificate generates a new tls.Certificate from the APIKey's
-// private and public key. The certificate can be customized by specifying
-// one or multiple CertificateOptions.
+// GenerateCertificate generates a new self-signed tls.Certificate
+// from the signer's public key and uses the signer to sign it.
+// The certificate can be customized by specifying one or multiple
+// CertificateOptions.
 //
 // By default, the returned certificate is valid for 90 days.
-func GenerateCertificate(key APIKey, options ...CertificateOption) (tls.Certificate, error) {
+//
+// It returns an error if key is nil, a nil [rsa.PrivateKey] or
+// [ecdsa.PrivateKey] pointer, or the zero value of an [APIKey]
+// or [mtls.PrivateKey].
+func GenerateCertificate(key crypto.Signer, options ...CertificateOption) (tls.Certificate, error) {
+	if err := checkSigner(key); err != nil {
+		return tls.Certificate{}, err
+	}
 	serialNumberLimit := new(big.Int).Lsh(big.NewInt(1), 128)
 	serialNumber, err := rand.Int(rand.Reader, serialNumberLimit)
 	if err != nil {
 		return tls.Certificate{}, err
 	}
+	publicKey, err := x509.MarshalPKIXPublicKey(key.Public())
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	identity := sha256.Sum256(publicKey)
 
 	template := x509.Certificate{
 		SerialNumber: serialNumber,
 		Subject: pkix.Name{
-			CommonName: key.Identity().String(),
+			CommonName: hex.EncodeToString(identity[:]),
 		},
 		NotBefore: time.Now().UTC(),
 		NotAfter:  time.Now().UTC().Add(90 * 24 * time.Hour),
@@ -121,67 +253,17 @@ func GenerateCertificate(key APIKey, options ...CertificateOption) (tls.Certific
 		option(&template)
 	}
 
-	certDER, err := x509.CreateCertificate(rand.Reader, &template, &template, key.Public(), key.Private())
+	certDER, err := x509.CreateCertificate(rand.Reader, &template, &template, key.Public(), key)
 	if err != nil {
 		return tls.Certificate{}, err
 	}
-	privPKCS8, err := x509.MarshalPKCS8PrivateKey(key.Private())
+	leaf, err := x509.ParseCertificate(certDER)
 	if err != nil {
 		return tls.Certificate{}, err
 	}
-	cert, err := tls.X509KeyPair(
-		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}),
-		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privPKCS8}),
-	)
-	if err != nil {
-		return tls.Certificate{}, err
-	}
-	if cert.Leaf == nil {
-		cert.Leaf, _ = x509.ParseCertificate(cert.Certificate[0])
-	}
-	return cert, nil
-}
-
-// apiKey is an APIKey implementation using Ed25519 public/private keys.
-type apiKey struct {
-	key      ed25519.PrivateKey
-	identity Identity
-}
-
-func (ak *apiKey) Public() crypto.PublicKey {
-	public := make([]byte, 0, len(ak.key[ed25519.SeedSize:]))
-	return ed25519.PublicKey(append(public, ak.key[ed25519.SeedSize:]...))
-}
-
-func (ak *apiKey) Private() crypto.PrivateKey {
-	private := make([]byte, 0, len(ak.key))
-	return ed25519.PrivateKey(append(private, ak.key...))
-}
-
-func (ak *apiKey) Identity() Identity { return ak.identity }
-
-func (ak *apiKey) String() string {
-	const Ed25519Type = 0
-	k := make([]byte, 0, 1+ed25519.SeedSize)
-	k = append(k, Ed25519Type)
-	k = append(k, ak.key[:ed25519.SeedSize]...)
-	return "kes:v1:" + base64.StdEncoding.EncodeToString(k)
-}
-
-func ed25519Identity(pubKey []byte) (Identity, error) {
-	type publicKeyInfo struct {
-		Algorithm pkix.AlgorithmIdentifier
-		PublicKey asn1.BitString
-	}
-	derPublicKey, err := asn1.Marshal(publicKeyInfo{
-		Algorithm: pkix.AlgorithmIdentifier{
-			Algorithm: asn1.ObjectIdentifier{1, 3, 101, 112},
-		},
-		PublicKey: asn1.BitString{BitLength: len(pubKey) * 8, Bytes: pubKey},
-	})
-	if err != nil {
-		return "", err
-	}
-	id := sha256.Sum256(derPublicKey)
-	return Identity(hex.EncodeToString(id[:])), nil
+	return tls.Certificate{
+		Certificate: [][]byte{certDER},
+		PrivateKey:  key,
+		Leaf:        leaf,
+	}, nil
 }

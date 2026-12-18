@@ -1,9 +1,10 @@
 module github.com/minio/kms-go/kes
 
-go 1.26
+go 1.27
 
 require (
 	aead.dev/mem v0.2.0
+	aead.dev/mtls v0.5.1
 	github.com/prometheus/client_model v0.6.3
 	github.com/prometheus/common v0.73.0
 )
